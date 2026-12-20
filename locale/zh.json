@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "删除会话",
+    "description": "从会话行菜单删除会话，确认方式可配置。",
+    "detail": "README.zh-CN.md"
+  }
+}
