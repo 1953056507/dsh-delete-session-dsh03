@@ -9,6 +9,12 @@
 // host/archived-sessions-changed 廣播即時隱藏該會話（同時優雅處理
 // 「當前會話」：客戶端會自動清空選擇），避免刪除後仍殘留於清單。
 //
+// DSH 的「歸檔」不是「刪除」：它會保留 archivedSessionIds、pinnedSessionIds
+// 與工作區原始 sessionIds，讓會話仍可取消歸檔。因此本外掛在目錄確實刪除後
+// 還會清理這些持久化引用；冷會話立即清理，仍駐留記憶體的閒置會話先以歸檔
+// 墓碑隱藏，待 DSH 下次啟動、記憶體釋放後由孤兒引用自癒清掉。投影快取是
+// 可丟棄的衍生資料，亦會一併移除，避免為已刪會話留下可被誤認為可恢復的摘要。
+//
 // 持久化 API 說明：
 //   - sessionPersistence.list() 現在回傳 SessionPersistenceSnapshot，
 //     會話 id 位於 snapshot.header.id（舊版的頂層 id 已移除）。
@@ -23,8 +29,9 @@
 // client.js 以 plugins.bundle.config 註冊，並以同一命名空間讀寫 Config 的
 // volatile 欄位 confirmMode；主機端不讀取該值，刪除確認完全在瀏覽器端執行。
 
-import { rm } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, readdir, rm, rmdir, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
 
 // 穩定的 Cordis 外掛名稱與所需的 host 服務。
@@ -33,6 +40,9 @@ export const inject = ["sessions", "sessionPersistence", "workspaceRegistry", "a
 
 const ROUTE = "/delete-session/delete";
 const MAX_BODY_BYTES = 16 * 1024;
+const WORKSPACE_DOMAIN = "workspace";
+const PROJECTION_CACHE_DOMAIN = "session_projcache";
+const PRUNE_PROBE_ID = "__delete_session_prune_probe__";
 
 // ---------- 使用者設定（刪除確認方式） ----------
 
@@ -178,6 +188,413 @@ async function locateLogPath(ctx, sessionId, snapshot) {
 }
 
 /**
+ * 記錄非致命的自癒清理警告，不讓輔助清理掩蓋已完成的刪除。
+ */
+function logWarning(ctx, message, error) {
+  const detail = error === undefined ? "" : `: ${error instanceof Error ? error.message : String(error)}`;
+  try {
+    if (typeof ctx.logger?.warn === "function") ctx.logger.warn(`[delete-session] ${message}${detail}`);
+    else console.warn(`[delete-session] ${message}${detail}`);
+  } catch {
+    // 記錄失敗不能反向阻斷刪除或清理。
+  }
+}
+
+/**
+ * 從 storageDomain 取得已開啟的原始 domain。
+ *
+ * workspace 與 session_projcache 都由 host 核心開啟，本外掛只借用它們的
+ * 唯讀視圖／可丟棄快取表；workspace 的寫入仍一律走 WorkspaceRegistry 的
+ * 公開方法，確保 registry 的記憶體狀態、耐久化與變更事件保持一致。
+ */
+function getOpenDomain(ctx, name) {
+  try {
+    const facility = typeof ctx.get === "function" ? ctx.get("storageDomain") : ctx.storageDomain;
+    return typeof facility?.get === "function" ? facility.get(name) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 唯讀的 workspace 原始表。
+ *
+ * WorkspaceRegistry.list()／entity.sessionIds 會把 journal 中已不存在或
+ * cwd 已失效的候選過濾掉，因此只看公開投影永遠找不到「只剩 ID 的舊記錄」。
+ * DSH 0.3 的 storageDomain 提供原始表；若部署未注入 storageDomain，再回退
+ * 到 registry 執行期仍保留的 `table`。只讀不寫。
+ */
+function getRawWorkspaceTable(ctx) {
+  const domain = getOpenDomain(ctx, WORKSPACE_DOMAIN);
+  if (typeof domain?.table === "function") return domain.table("workspaces");
+  const privateTable = ctx.workspaceRegistry?.table;
+  return privateTable !== undefined
+    && typeof privateTable.get === "function"
+    && typeof privateTable.entries === "function"
+    ? privateTable
+    : undefined;
+}
+
+/**
+ * 投影快取的表。它沒有公開的單筆刪除 API，但 domain table 是核心公開的
+ * KV 介面；此快取本身宣告為可丟棄的衍生資料，刪除指定已刪目標不會影響日誌。
+ * 優先用 storageDomain；若尚未開放該 domain，回退到 service 執行期的 table。
+ */
+function getProjectionCacheTable(ctx) {
+  const domain = getOpenDomain(ctx, PROJECTION_CACHE_DOMAIN);
+  if (typeof domain?.table === "function") return domain.table("sessions");
+  try {
+    const service = typeof ctx.get === "function" ? ctx.get("sessionProjectionCache") : ctx.sessionProjectionCache;
+    const table = service?.table;
+    return table !== undefined
+      && typeof table.keys === "function"
+      && typeof table.deleteMany === "function"
+      ? table
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 讀取持久化引用的原始快照，包含被公開投影隱藏的懸空成員。
+ *
+ * @returns {{
+ *   archived: Set<string>,
+ *   pinned: Set<string>,
+ *   memberships: Map<string, string[]>,
+ *   rawWorkspaceAvailable: boolean
+ * }}
+ */
+function readSessionReferenceSnapshot(ctx) {
+  const registry = ctx.workspaceRegistry;
+  const archived = new Set(Array.isArray(registry.archivedSessionIds) ? registry.archivedSessionIds : []);
+  const pinned = new Set(Array.isArray(registry.pinnedSessionIds) ? registry.pinnedSessionIds : []);
+  const memberships = new Map();
+  const table = getRawWorkspaceTable(ctx);
+  if (table !== undefined) {
+    for (const workspace of registry.list()) {
+      const record = table.get(workspace.id);
+      if (record === undefined || !Array.isArray(record.sessionIds)) continue;
+      memberships.set(workspace.id, record.sessionIds.filter((id) => typeof id === "string"));
+    }
+  }
+  return { archived, pinned, memberships, rawWorkspaceAvailable: table !== undefined };
+}
+
+/** 計算一次引用快照中的記錄總數，供自癒報告實際減少的條目。 */
+function countSessionReferences(snapshot) {
+  let memberships = 0;
+  for (const ids of snapshot.memberships.values()) memberships += ids.length;
+  return snapshot.archived.size + snapshot.pinned.size + memberships;
+}
+
+/**
+ * 判斷會話是否仍駐留於 host 記憶體。
+ *
+ * `agents.get()` 涵蓋已 resume 的 agent；`sessions.get()` 也涵蓋只附加、
+ * 尚無 agent 的 session。兩者都必須為空，才能確定目前沒有任何元件還會
+ * 把該 ID 重新投影到列表或回寫延遲快取。
+ */
+function isSessionResident(ctx, sessionId) {
+  return ctx.agents?.get(sessionId) !== undefined || ctx.sessions?.get(sessionId) !== undefined;
+}
+
+/**
+ * 移除投影快取中指定會話的單筆衍生記錄。
+ *
+ * @returns {Promise<boolean>} 確實刪到一筆時為 true；不存在或服務未掛載為 false。
+ */
+async function removeProjectionCacheEntry(ctx, sessionId) {
+  const table = getProjectionCacheTable(ctx);
+  if (table === undefined || table.get(sessionId) === undefined) return false;
+  return (await table.delete(sessionId)) !== false;
+}
+
+/**
+ * 清除「目錄已確實刪除」的單一會話所有持久化引用。
+ *
+ * 先移除全域歸檔與置頂，再從每個 workspace 的原始帳本 detach，最後刪除
+ * 投影快取。每一步都是冪等的，部分失敗可由啟動自癒重試；不會碰任何其他
+ * 會話的日誌或有效成員。
+ *
+ * @returns {Promise<{archived: boolean, pinned: boolean, workspaceMemberships: number, projectionCache: boolean}>}
+ */
+export async function purgeDeletedSessionReferences(ctx, sessionId, { projectionCache = true } = {}) {
+  const registry = ctx.workspaceRegistry;
+  const removed = {
+    archived: false,
+    pinned: false,
+    workspaceMemberships: 0,
+    projectionCache: false
+  };
+
+  // 歸檔與置頂是獨立的 registry-global 集合；公開 getter 同步自權威狀態。
+  if (registry.archivedSessionIds.includes(sessionId)) {
+    await registry.unarchiveSession(sessionId);
+    removed.archived = true;
+  }
+  if (registry.pinnedSessionIds.includes(sessionId)) {
+    await registry.unpinSession(sessionId);
+    removed.pinned = true;
+  }
+
+  const table = getRawWorkspaceTable(ctx);
+  for (const workspace of registry.list()) {
+    let hadMembership = table === undefined;
+    if (table !== undefined) {
+      const record = table.get(workspace.id);
+      // WorkspaceEntity.detachSession 以原始帳本判斷是否有該 ID，即使它已被
+      // sessionIds 投影濾掉也刪得掉；這裡先讀原始帳本避免無謂的寫入。
+      hadMembership = Array.isArray(record?.sessionIds) && record.sessionIds.includes(sessionId);
+    }
+    if (!hadMembership) continue;
+    await workspace.detachSession(sessionId);
+    removed.workspaceMemberships += 1;
+  }
+
+  // 只有外掛確認由本次刪除交易產生的墓碑（或已同步刪完的冷會話）才可移除
+  // 投影快取；啟動時清理一般懸空引用不得順手刪除「日誌已丟、快取仍在」的
+  // 唯一恢復線索。
+  if (projectionCache) removed.projectionCache = await removeProjectionCacheEntry(ctx, sessionId);
+  return removed;
+}
+
+/**
+ * 從持久化後端找出 session 根目錄，用於保守辨識「目錄還在、但 header
+ * 暫時無法解析」的會話。這些目錄可能仍保有唯一可恢復的資料，不可清理。
+ */
+function resolveSessionRoot(ctx, snapshots) {
+  const backend = ctx.sessionPersistence;
+  for (const candidate of [backend?.root, backend?.config?.root]) {
+    if (typeof candidate === "string" && candidate.length > 0) return resolve(candidate);
+  }
+  // 快照位置為 <root>/<project>/<sessionId>/<log>；由此回推根目錄。
+  for (const snapshot of snapshots) {
+    const path = snapshot?.location?.path;
+    if (typeof path === "string" && path.length > 0) return dirname(dirname(dirname(path)));
+  }
+  return undefined;
+}
+
+/**
+ * 本外掛自己的「待收尾刪除」日誌目錄，位於 DSH_HOME 下（session 根目錄的
+ * 同級），不寫入原始碼倉庫或 profile 設定。每個目標一檔，檔名取 ID 的
+ * SHA-256，因此任意字元的 ID 都不會成為路徑遍歷；重試為冪等操作。
+ *
+ * 這份小日誌只用來證明「投影快取可刪」：一般懸空引用可由持久化清單判定，
+ * 但快取可能是日誌遭意外刪除後唯一的恢復資料，不能僅憑「找不到日誌」就清。
+ */
+const PENDING_CLEANUP_DIRNAME = ".delete-session-pending";
+
+function getPendingCleanupDir(ctx) {
+  const root = resolveSessionRoot(ctx, []);
+  return root === undefined ? undefined : join(dirname(root), PENDING_CLEANUP_DIRNAME);
+}
+
+function getPendingCleanupMarker(ctx, sessionId) {
+  const dir = getPendingCleanupDir(ctx);
+  if (dir === undefined) return undefined;
+  return join(dir, `${createHash("sha256").update(sessionId, "utf8").digest("hex")}.json`);
+}
+
+/** 在遞迴刪除前落下一筆小標記；崩潰或閒置會話駐留時，下次啟動據此完成快取收尾。 */
+async function markPendingCleanup(ctx, sessionId) {
+  const marker = getPendingCleanupMarker(ctx, sessionId);
+  if (marker === undefined) return false;
+  await mkdir(dirname(marker), { recursive: true });
+  await writeFile(marker, JSON.stringify({ sessionId, createdAt: new Date().toISOString() }), "utf8");
+  return true;
+}
+
+/** 成功清理或確認刪除並未完成時移除單筆標記；只刪自己命名的雜湊檔。 */
+async function clearPendingCleanup(ctx, sessionId) {
+  const marker = getPendingCleanupMarker(ctx, sessionId);
+  if (marker === undefined) return;
+  await rm(marker, { force: true });
+  try {
+    // 只在整齊空掉時移除目錄；併發刪除尚有其他標記時 rmdir 會失敗，忽略即可。
+    await rmdir(dirname(marker));
+  } catch {
+    // 目錄不存在或仍有其他待收尾項目。
+  }
+}
+
+/** 讀出外掛先前留下的待收尾 ID；壞掉或不含合法 sessionId 的檔案略過。 */
+async function readPendingCleanupIds(ctx) {
+  const dir = getPendingCleanupDir(ctx);
+  if (dir === undefined) return new Set();
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") return new Set();
+    logWarning(ctx, "could not read the pending-cleanup journal", error);
+    return new Set();
+  }
+  const ids = new Set();
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, entry.name), "utf8"));
+      if (typeof parsed?.sessionId !== "string" || parsed.sessionId.length === 0) continue;
+      const expectedName = `${createHash("sha256").update(parsed.sessionId, "utf8").digest("hex")}.json`;
+      // 只信任內容與雜湊檔名相符的本外掛標記，避免壞檔／人工誤放指向別的會話。
+      if (entry.name === expectedName) ids.add(parsed.sessionId);
+      else logWarning(ctx, `ignored a pending-cleanup marker whose filename does not match its session id (${entry.name})`);
+    } catch (error) {
+      logWarning(ctx, `ignored an unreadable pending-cleanup marker (${entry.name})`, error);
+    }
+  }
+  return ids;
+}
+
+/**
+ * 掃描 session 根目錄下所有以會話 ID 命名的目錄。
+ *
+ * @returns {Promise<Set<string>|null>} 掃描失敗（非 ENOENT）時為 null，
+ *   呼叫端據此跳過快取清理，避免把暫時讀不到的會話誤判為已刪除。
+ */
+async function scanPersistedSessionDirectories(ctx, snapshots) {
+  const root = resolveSessionRoot(ctx, snapshots);
+  if (root === undefined) return null;
+  try {
+    const ids = new Set();
+    const projects = await readdir(root, { withFileTypes: true });
+    for (const project of projects) {
+      if (!project.isDirectory()) continue;
+      const sessions = await readdir(join(root, project.name), { withFileTypes: true });
+      for (const session of sessions) if (session.isDirectory()) ids.add(session.name);
+    }
+    return ids;
+  } catch (error) {
+    if (error?.code === "ENOENT") return new Set();
+    logWarning(ctx, "skipped projection-cache pruning because the session root could not be scanned", error);
+    return null;
+  }
+}
+
+/**
+ * 啟動時清理「已無任何有效日誌、也無 live 物件」的持久化引用，並收尾外掛
+ * 自己留下的待刪快取標記。
+ *
+ * 這是刪除交易的耐久收尾：仍在 host 記憶體中的節流會話，其日誌已於本次
+ * 執行期刪除，必須保留歸檔墓碑直到程序退出；下次啟動時才由這裡移除墓碑、
+ * 原始 workspace 成員、殘餘置頂與投影快取。舊版外掛或 DSH 本身留下的同類
+ * 懸空資料也會一併自癒，毋須逐筆手動修 JSON。
+ *
+ * 已知會話 = live sessions + 持久化後端可解析的快照 + session 根目錄中仍存在
+ * 的目錄名。第三項是刻意保守：即使日誌損壞，也不會被當成孤兒清掉；一般
+ * 懸空引用不刪快取，只有帶本外掛標記的已刪目標才收尾快取。
+ *
+ * @returns {Promise<{scanned: number, removed: {...}, remainingFailures: string[], projectionCacheSkipped: boolean}>}
+ */
+export async function pruneOrphanedSessionReferences(ctx) {
+  const registry = ctx.workspaceRegistry;
+  const snapshots = await ctx.sessionPersistence.list();
+  const known = new Set();
+  for (const session of ctx.sessions?.list?.() ?? []) if (typeof session?.id === "string") known.add(session.id);
+  for (const snapshot of snapshots) {
+    const id = snapshot?.header?.id;
+    if (typeof id === "string" && id.length > 0) known.add(id);
+  }
+  const diskIds = await scanPersistedSessionDirectories(ctx, snapshots);
+  if (diskIds !== null) for (const id of diskIds) known.add(id);
+
+  const before = readSessionReferenceSnapshot(ctx);
+  const candidates = [];
+  const seen = new Set();
+  const consider = (id) => {
+    if (typeof id !== "string" || id.length === 0 || known.has(id) || seen.has(id)) return;
+    seen.add(id);
+    candidates.push(id);
+  };
+  for (const id of before.archived) consider(id);
+  for (const id of before.pinned) consider(id);
+  for (const ids of before.memberships.values()) for (const id of ids) consider(id);
+
+  const failures = [];
+  const failedIds = new Set();
+  for (const id of candidates) {
+    // 快照後若恰好有會話被恢復，保留它；已駐留的會話由啟動後正常使用。
+    if (isSessionResident(ctx, id)) continue;
+    try {
+      await purgeDeletedSessionReferences(ctx, id, { projectionCache: false });
+    } catch (error) {
+      failures.push(id);
+      failedIds.add(id);
+      logWarning(ctx, `failed to clean orphaned references for ${id}; it will be retried on the next start`, error);
+    }
+  }
+
+  // 若沒有 storageDomain 可讀原始表，仍用一次無害的 detach 觸發實體自身的
+  // 過濾候選清除（不存在的 probe 不會被寫入）；正常 DSH host 不會走此回退。
+  if (!before.rawWorkspaceAvailable) {
+    for (const workspace of registry.list()) {
+      try {
+        await workspace.detachSession(PRUNE_PROBE_ID);
+      } catch (error) {
+        logWarning(ctx, "failed to trigger workspace candidate pruning", error);
+      }
+    }
+  }
+
+  // 投影快取只對本外掛留下的待收尾標記動手，不遍歷刪除所有「無日誌」快取：
+  // 日誌若因插件以外的原因遺失，該快取可能是唯一尚可恢復的摘要。
+  let projectionCacheEntries = 0;
+  let projectionCacheSkipped = false;
+  const pendingCleanupIds = await readPendingCleanupIds(ctx);
+  const cacheTable = getProjectionCacheTable(ctx);
+  for (const id of pendingCleanupIds) {
+    // 極少數情況：熱重載時會話仍駐留，保留標記到真正重啟。
+    if (isSessionResident(ctx, id)) continue;
+    // 日誌或目錄還在 ⇒ 上次刪除在 rm 前中止／失敗，不動任何內容，只清本外掛
+    // 的過期標記；快取與會話保留給使用者。
+    if (known.has(id)) {
+      try {
+        await clearPendingCleanup(ctx, id);
+      } catch (error) {
+        logWarning(ctx, `could not clear a stale pending-cleanup marker for ${id}`, error);
+      }
+      continue;
+    }
+    // 掃描失敗時無法證明目錄真的不存在，亦不刪快取。
+    if (diskIds === null || failedIds.has(id)) {
+      projectionCacheSkipped = true;
+      continue;
+    }
+    if (cacheTable === undefined) {
+      projectionCacheSkipped = true;
+      continue;
+    }
+    try {
+      if (await removeProjectionCacheEntry(ctx, id)) projectionCacheEntries += 1;
+      await clearPendingCleanup(ctx, id);
+    } catch (error) {
+      projectionCacheSkipped = true;
+      logWarning(ctx, `could not finish projection-cache cleanup for ${id}; it will be retried on the next start`, error);
+    }
+  }
+
+  const after = readSessionReferenceSnapshot(ctx);
+  let membershipDelta = 0;
+  for (const ids of before.memberships.values()) membershipDelta += ids.length;
+  for (const ids of after.memberships.values()) membershipDelta -= ids.length;
+  const removed = {
+    archived: Math.max(0, before.archived.size - after.archived.size),
+    pinned: Math.max(0, before.pinned.size - after.pinned.size),
+    workspaceMemberships: Math.max(0, membershipDelta),
+    projectionCacheEntries
+  };
+  return {
+    scanned: countSessionReferences(before),
+    removed,
+    remainingFailures: failures,
+    projectionCacheSkipped
+  };
+}
+
+/**
  * 以 UTF-8 編碼讀取 HTTP 請求本文。
  *
  * 讀取過程中若累計位元組數超過 `cap` 上限，即拋出帶有
@@ -298,13 +715,57 @@ async function handleDelete(ctx, req, res) {
     }
   }
 
+  // 先落「本次刪除待收尾」標記再 rm：若程序在 rm 後、引用清理前退出，
+  // 下次啟動能只對這個已確認刪除的目標移除投影快取，而不誤傷其他孤兒快取。
+  try {
+    if (!(await markPendingCleanup(ctx, sessionId))) {
+      logWarning(ctx, "pending-cleanup journal is unavailable; deletion continues without durable cache cleanup");
+    }
+  } catch (error) {
+    logWarning(ctx, "could not write the pending-cleanup marker; deletion continues with best-effort cleanup", error);
+  }
+
   try {
     await rm(sessionDir, { recursive: true, force: false });
   } catch {
+    // 目錄仍在，刪除沒有完成；清掉剛寫的標記，不動會話或快取。
+    try {
+      await clearPendingCleanup(ctx, sessionId);
+    } catch (error) {
+      logWarning(ctx, `could not clear the pending-cleanup marker after a failed delete for ${sessionId}`, error);
+    }
     return sendJson(res, 500, { ok: false, code: "DELETE_FAILED", error: "failed to delete the session directory" });
   }
 
-  return sendJson(res, 200, { ok: true });
+  // 目錄已不可逆地刪除。冷會話不再有任何可投影或寫入快取的 live 物件，
+  // 立即清掉歸檔／置頂／工作區成員／投影快取；仍駐留記憶體的閒置會話則
+  // 保留歸檔墓碑，避免在 host 重啟前以幽靈會話回到側欄，並由啟動自癒收尾。
+  // 清理失敗不回報刪除失敗（檔案已不在），由下次啟動的孤兒清理重試。
+  if (isSessionResident(ctx, sessionId)) {
+    return sendJson(res, 200, {
+      ok: true,
+      cleanup: { complete: false, deferred: true, reason: "RESIDENT_UNTIL_RESTART" }
+    });
+  }
+
+  try {
+    const removed = await purgeDeletedSessionReferences(ctx, sessionId);
+    try {
+      await clearPendingCleanup(ctx, sessionId);
+    } catch (error) {
+      logWarning(ctx, "references were removed, but the completed pending-cleanup marker could not be cleared", error);
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      cleanup: { complete: true, removed }
+    });
+  } catch (error) {
+    logWarning(ctx, `session directory was deleted, but reference cleanup for ${sessionId} is pending`, error);
+    return sendJson(res, 200, {
+      ok: true,
+      cleanup: { complete: false, deferred: true, reason: "PENDING_ORPHAN_PRUNE" }
+    });
+  }
 }
 
 /**
@@ -346,6 +807,27 @@ export function apply(ctx, config) {
     path: ROUTE,
     handler
   }), "delete-session: delete route");
+
+  // 啟動自癒：補清舊版外掛留下的歸檔／成員 ID，以及已刪除、仍駐留過的
+  // 會話在 host 退出後留下的墓碑、孤立置頂與投影快取。等投影快取服務完成
+  // 初始化再排入下一個 event-loop turn，不阻塞外掛掛載與 UI 啟動。
+  ctx.inject(["sessionProjectionCache"], () => {
+    setImmediate(() => {
+      void pruneOrphanedSessionReferences(ctx).then((report) => {
+        const total = report.removed.archived + report.removed.pinned
+          + report.removed.workspaceMemberships + report.removed.projectionCacheEntries;
+        if (total === 0 && report.remainingFailures.length === 0) return;
+        const message = `[delete-session] orphan-reference cleanup: archived=${report.removed.archived}, `
+          + `pinned=${report.removed.pinned}, workspaceMemberships=${report.removed.workspaceMemberships}, `
+          + `projectionCacheEntries=${report.removed.projectionCacheEntries}, `
+          + `remainingFailures=${report.remainingFailures.length}`;
+        if (typeof ctx.logger?.info === "function") ctx.logger.info(message);
+        else console.info(message);
+      }).catch((error) => {
+        logWarning(ctx, "orphan-reference cleanup failed; it will be retried on the next start", error);
+      });
+    });
+  });
 
   // 設定頁政策：本外掛自帶設定卡片（client.js 註冊 plugins.bundle.config），
   // 因此宣告不從 schema 自動生成頁面。0.2.0 的這個政策只是一個描述位，

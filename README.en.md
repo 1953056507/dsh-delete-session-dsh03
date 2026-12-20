@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 **Permanently delete unwanted sessions from a session row's `…` menu, with a configurable confirmation mode.**
 
-This local build is **1.3.0-local.1**, adapted from Kagurazakayashi's `@kagurazakayashi/dsh-delete-session@1.2.2` (MIT) and tested with **DeepSeek Harness 0.3.0-rc.4**.
+This local build is **1.4.0-local.1**, adapted from Kagurazakayashi's `@kagurazakayashi/dsh-delete-session@1.2.2` (MIT) and tested with **DeepSeek Harness 0.3.0-rc.4**.
 
 ![Delete session in its armed warning state, from an isolated test profile](docs/delete-menu-armed.png)
 
@@ -39,7 +39,7 @@ If **Plugins → Installed** already lists `@kagurazakayashi/dsh-delete-session`
    ```
 
 4. Wait for **Installed**, then select **Enable now**.
-5. If the list does not update, press `F5`. **Plugins → Installed** should now list **Delete session** version **1.3.0-local.1**, enabled and without an incompatible / not-running warning.
+5. If the list does not update, press `F5`. **Plugins → Installed** should now list **Delete session** version **1.4.0-local.1**, enabled and without an incompatible / not-running warning.
 6. Hover a non-empty session row, open its `…` button, and confirm **Delete session / 删除会话** appears.
 
 ### Option B — install with the DSH CLI
@@ -58,7 +58,7 @@ If upstream 1.2.2 is still present, remove it through the official UI or CLI bef
 
 ### Verify
 
-- **Plugins → Installed** lists **Delete session / 删除会话** `v1.3.0-local.1` without the red incompatible / not-running state.
+- **Plugins → Installed** lists **Delete session / 删除会话** `v1.4.0-local.1` without the red incompatible / not-running state.
 - A non-empty session's `…` menu contains **Delete session / 删除会话**.
 - The plugin detail page shows the Chinese/English adaptation notes and an expandable **Delete session / 删除会话** settings card with three modes: **Click again**, **Confirm in a dialog**, and **Delete immediately (dangerous)**.
 
@@ -81,11 +81,38 @@ Developers can install a local checkout with a `link:` dependency so an npm upda
   - `click-again` (default): the first click turns the item red and changes its label to “Click again to delete”; a second click within 8 seconds performs the deletion.
   - `dialog`: closes the menu and opens a confirmation dialog whose initial focus is Cancel.
   - `instant`: deletes on the first click with no second confirmation (dangerous).
-- **Real deletion**: the host exposes `POST /delete-session/delete`. It archives the session first so the sidebar hides it, then recursively removes that session's own directory (log and any other files inside it).
+- **Real deletion**: the host exposes `POST /delete-session/delete`. It archives the session first so the sidebar hides it, recursively removes that session's own directory (log and any other files inside it), then clears the durable archive, pin, raw workspace membership and projection-cache references.
+- **Durable reference cleanup**: a cold session is fully cleaned immediately; an opened idle session that still resides in host memory keeps a temporary archive tombstone to prevent a ghost row and is finalized automatically on the next startup (see below).
 - **Running-work protection**: an agent whose status is not `idle` is refused with HTTP 409. Under DSH 0.3, if `workspace/session-activity` reports other active work, the archive refusal is also returned as 409 and no file is removed.
 - **Actionable errors**: running, missing, network and delete errors are shown in the UI.
 - **Persistent settings**: the config card uses official `configForms` for namespace `delete-session`; saving writes the `config.confirmMode` entry of the `id: delete-session` row in the profile's `cordis.patch.yml`. “Reset to default” clears the override.
 - **Safety checks**: the directory's basename must exactly equal the session id before recursive removal; request bodies are capped at 16 KB; only POST is accepted; the route uses DSH Web's default authentication.
+
+## 1.4.0: no more workspace ghosts after deletion
+
+In DSH, **Archive** is not **Delete**: archiving intentionally retains the global `archivedSessionIds`, `pinnedSessionIds` and raw workspace `sessionIds` so a session can later be unarchived. The old plugin only archived and removed the directory, which left IDs of nonexistent sessions in `workspace.json`.
+
+Version 1.4.0 treats file removal and reference cleanup as one finalization transaction:
+
+- **Cold session not opened in this host process**: after its directory is gone, the plugin removes it from the global archive/pin sets through `WorkspaceRegistry`, detaches it from every workspace's raw account, and deletes its projection snapshot. The response reports `cleanup.complete: true` with per-kind removal counts; a reloaded page cannot show the session again.
+- **Opened idle session still resident in memory**: DSH 0.3 exposes no public `evict agent` operation. Dropping its archive entry immediately would let the sidebar project that log-less in-memory object as a ghost. This build keeps the **temporary archive tombstone** until DSH restarts and writes a small pending-finalization marker containing only the ID under `DSH_HOME/.delete-session-pending/`. On the next start the file and in-memory object are gone; startup self-healing removes the tombstone, raw workspace membership, leftover pin and projection snapshot, then removes the marker.
+- **Startup self-healing**: on every host start (and on a hot plugin reload), it compares the durable workspace references with “live sessions + persisted snapshots + directory names still present under `sessions/`”. It removes only archived IDs, pinned IDs and raw workspace members that are definitely absent from all three. This automatically clears dangling records left by older plugin versions, such as the 69 stale archive IDs seen in the real workspace, while preserving every session that still has a valid log, parseable snapshot or directory.
+- **Recovery-evidence protection**: a projection snapshot can outlive its log. The plugin deletes a snapshot only for a cold session it has explicitly deleted itself, or for a target carrying its own pending marker. Routine startup self-healing removes ID references only: it **never treats a cache-only session as garbage**. If a marker exists but the session directory is still present (for example, a previous deletion failed before `rm`), the session and cache are preserved and only the stale marker is dropped.
+- **Running-work guard unchanged**: a non-idle agent, or any remaining task reported by DSH's `workspace/session-activity`, still yields `409 LIVE_SESSION`; no directory, reference or pending marker is touched.
+
+The endpoint remains `POST /delete-session/delete` with `{ sessionId }`; the new `cleanup` field is diagnostic:
+
+```json
+{
+  "ok": true,
+  "cleanup": {
+    "complete": true,
+    "removed": { "archived": true, "pinned": false, "workspaceMemberships": 1, "projectionCache": true }
+  }
+}
+```
+
+A resident session returns `cleanup: { complete: false, deferred: true, reason: "RESIDENT_UNTIL_RESTART" }`. Once the directory is really gone the route returns `200 ok: true`; if a durable reference write fails, `cleanup.complete` is `false` and startup retries it instead of reporting a completed file deletion as failed.
 
 ## Finding the settings card on DSH 0.3
 
@@ -108,10 +135,12 @@ To use it, reveal a non-empty session row's `…` button (`会话“标题”的
 
 ## Changes from upstream 1.2.2
 
-1. **Compatibility metadata**: version `1.3.0-local.1`; DSH peers moved from `>=0.2.0-rc.1 <0.3.0-0` to `>=0.3.0-rc.4 <0.4.0-0`; explicit `engines.dsh`.
+1. **Compatibility metadata**: version `1.4.0-local.1`; DSH peers moved from `>=0.2.0-rc.1 <0.3.0-0` to `>=0.3.0-rc.4 <0.4.0-0`; explicit `engines.dsh`.
 2. **Use the 0.3 public log location first**: `locateLogPath` now reads `snapshot.location.path` from `sessionPersistence.list()` when available, then falls back to `resolveCurrentLog(id)` and the backend's `locate(header)` for compatibility with compressed/current and historical logs.
 3. **Stronger active-work guard**: if `workspaceRegistry.archiveSession` rejects with `WorkspaceActiveSessionError`, the route returns `409 LIVE_SESSION` instead of swallowing the archive error and removing files.
 4. **Docs and localization metadata**: updated Chinese/English detail documents, preserved the existing settings namespace, route, slot, icon and confirmation behaviors.
+5. **Post-delete reference cleanup**: uses `WorkspaceRegistry.unarchiveSession` / `unpinSession` / `WorkspaceEntity.detachSession` to remove archive, pin and every raw workspace membership, instead of mistaking DSH's intentionally retained Archive state for finished deletion.
+6. **Resident tombstone and crash-safe finalization**: idle sessions that cannot be evicted immediately are finalized on the next start. The pending marker is written before `rm`; the matching projection snapshot is removed only after the session directory is confirmed gone, and unrelated orphan caches are left alone.
 
 The existing host and browser seams were checked against DSH 0.3.0-rc.4: `webServer.register({ kind: 'exact', path, handler })`; injected `sessions` / `agents` / `sessionPersistence` / `workspaceRegistry`; `agents.get(id).status !== 'idle'`; `SessionPersistenceSnapshot.header.id` and `location`; compressed `session.v4.jsonl.zstd` inside the directory named by session id; and client `slots.inject/register`, `locale.register`, `configForms.whileServed/get/set/unset`. The only visible difference is menu order, as explained above.
 
@@ -119,7 +148,17 @@ The existing host and browser seams were checked against DSH 0.3.0-rc.4: `webSer
 
 In an isolated DSH Web 0.3.0-rc.4 profile (separate `DSH_HOME`, no real user data touched):
 
-- The plugin lists as **Delete session / 删除会话**, version 1.3.0-local.1, enabled, with no incompatibility or “not running” warning and zero browser console/page errors.
+**1.4.0 cleanup regression**
+
+- A synthetic DSH v4 fixture starts with 70 dangling `archivedSessionIds`, one dangling pinned ID, two raw workspace members that exist only as IDs, and one cache-only session with no log. Startup removes all 70 archive IDs, the stale pin and both stale members from the raw `workspace.json` records. It preserves the three on-disk sessions, their membership and caches, and also preserves the cache-only session (recovery-evidence protection).
+- **Cold deletion**: deleting a never-opened session through `POST /delete-session/delete` returns `200` with `cleanup.complete: true`; its directory and cache disappear immediately and its archive, pin and raw workspace entries are all absent, while sibling sessions remain untouched. After a page reload its row is gone and browser console/page errors are zero.
+- **Resident idle deletion**: first opening the session in the browser makes it resident; deleting it removes the directory immediately and hides the row without a ghost. The tombstone and pending marker remain and the API returns `RESIDENT_UNTIL_RESTART`. Restarting the same isolated `DSH_HOME` removes the tombstone, raw member and **that target's** cache, and empties the marker directory. The cache-only session without a deletion marker and the retained session's directory/cache survive; the UI shows no ghost row.
+- **Aborted-deletion protection**: pre-seeding a pending marker for a still-existing session and restarting preserves its directory, cache, workspace membership and pin, while dropping only the stale marker.
+- `GET /delete-session/delete` returns 405; an unknown ID returns 404 without changing storage.
+
+**1.3.0 interaction baseline (inherited; client code unchanged)**
+
+- At the 1.3.0 baseline the plugin listed as **Delete session / 删除会话**, version 1.3.0-local.1, enabled, with no incompatibility or “not running” warning and zero browser console/page errors.
 - A real non-empty test session's `…` menu shows 删除会话. First click keeps the menu open and changes it to the red “再次点击删除”; the directory remains. Second click returns `200 {"ok":true}`, removes the row from the sidebar, and deletes the session directory including `session.v4.jsonl.zstd`.
 - The settings card expands with all three choices; saving `dialog` writes `confirmMode: dialog` into the test profile's `cordis.patch.yml`; resetting removes the override.
 
@@ -137,6 +176,8 @@ In an isolated DSH Web 0.3.0-rc.4 profile (separate `DSH_HOME`, no real user dat
 - Targets DSH **0.3.x** (tested on 0.3.0-rc.4). Users still on 0.2.x can continue with upstream npm 1.2.2.
 - On 0.3 the legacy session-menu item renders before built-in Archive. Preserving the inline, menu-stays-open two-step state would need a future port to the structured `contextMenus` API.
 - Deletion is permanent and does not use the trash. `instant` has no second confirmation.
+- For an opened idle session still resident in memory, its archive tombstone, raw workspace entry and projection cache stay on disk until the next DSH start; removing them while the host still projects that object would create a ghost row. Startup finalizes them automatically, including after upgrading a host that already has old dangling records.
+- Startup cleanup relies on DSH 0.3's workspace storage and projection-cache domain shapes. It only removes references and derivative cache entries; it cannot restore lost conversation logs.
 - This is a local fork; a later DSH release may change persistence or menu APIs again.
 
 ## License and credit
